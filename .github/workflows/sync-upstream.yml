@@ -1,0 +1,150 @@
+name: Sync Upstream
+
+# Polls bjarneo/flux for a new stable release (GitHub Actions has no cross-repo
+# release webhook). Between releases this exits in a few seconds as a no-op.
+# When a new release appears, it syncs master and rebases
+# direct-android-mac-clipboard onto that release commit. On a conflict or
+# workflow-file permission block, it opens or updates a single issue on the fork.
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'jmr533/flux'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      UPSTREAM_SLUG: bjarneo/flux
+      UPSTREAM_REPO: https://github.com/bjarneo/flux.git
+      UPSTREAM_BRANCH: master
+      FORK_BRANCH: direct-android-mac-clipboard
+      ISSUE_TITLE: Upstream sync needs manual resolution
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.FORK_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Sync on new upstream release
+        run: |
+          set -euo pipefail
+
+          latest_tag=$(gh api "repos/${UPSTREAM_SLUG}/releases/latest" --jq '.tag_name')
+          if [ -z "$latest_tag" ] || [ "$latest_tag" = "null" ]; then
+            echo "No published release found on $UPSTREAM_SLUG."
+            exit 0
+          fi
+
+          git remote add upstream "$UPSTREAM_REPO"
+          git fetch --no-tags upstream "refs/tags/${latest_tag}:refs/tags/${latest_tag}"
+          target_sha=$(git rev-parse "${latest_tag}^{commit}")
+          target_short=$(git rev-parse --short "$target_sha")
+
+          open_issue() {
+            local body="$1"
+            local existing
+            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title --jq ".[] | select(.title == \"$ISSUE_TITLE\") | .number" | head -n 1 || true)
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$body"
+            fi
+          }
+
+          close_issue_if_open() {
+            local note="$1"
+            local existing
+            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title --jq ".[] | select(.title == \"$ISSUE_TITLE\") | .number" | head -n 1 || true)
+            if [ -n "$existing" ]; then
+              gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "$note"
+            fi
+          }
+
+          if git merge-base --is-ancestor "$target_sha" HEAD; then
+            echo "$FORK_BRANCH already includes latest upstream release $latest_tag ($target_short)."
+            close_issue_if_open "Resolved: \`$FORK_BRANCH\` includes \`$UPSTREAM_SLUG@$latest_tag\` (\`$target_short\`)."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Keep the fork's master branch synced when a new release lands.
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f "branch=$UPSTREAM_BRANCH" || true
+
+          commits=$(git log --oneline "HEAD..$target_sha" | head -n 30)
+          echo "New upstream release $latest_tag ($target_short) detected; rebasing $FORK_BRANCH..."
+
+          if ! git rebase "$target_sha"; then
+            conflicts=$(git diff --name-only --diff-filter=U || true)
+            git rebase --abort || true
+            body=$(cat <<EOF
+          Automatic rebase of \`$FORK_BRANCH\` onto upstream release \`$UPSTREAM_SLUG@$latest_tag\` (\`$target_short\`) hit merge conflicts.
+
+          ### Conflicting files
+          \`\`\`
+          ${conflicts:-"(see workflow logs)"}
+          \`\`\`
+
+          ### Commits in $latest_tag
+          \`\`\`
+          $commits
+          \`\`\`
+
+          ### Resolve locally
+          \`\`\`sh
+          git fetch origin --tags
+          git checkout $FORK_BRANCH
+          git rebase $latest_tag
+          git push --force-with-lease --no-tags fork $FORK_BRANCH
+          \`\`\`
+
+          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          )
+            open_issue "$body"
+            exit 1
+          fi
+
+          if ! push_err=$(git push --force-with-lease --no-tags origin "HEAD:$FORK_BRANCH" 2>&1); then
+            echo "$push_err"
+            body=$(cat <<EOF
+          Rebase of \`$FORK_BRANCH\` onto upstream release \`$UPSTREAM_SLUG@$latest_tag\` (\`$target_short\`) succeeded cleanly, but pushing failed (usually because the release modified a file under \`.github/workflows/\` and \`GITHUB_TOKEN\` lacks \`workflow\` scope).
+
+          ### Push output
+          \`\`\`
+          $push_err
+          \`\`\`
+
+          ### Fix locally (or add a \`SYNC_TOKEN\` secret with \`workflow\` scope)
+          \`\`\`sh
+          git fetch origin --tags
+          git checkout $FORK_BRANCH
+          git rebase $latest_tag
+          git push --force-with-lease --no-tags fork $FORK_BRANCH
+          \`\`\`
+
+          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          )
+            open_issue "$body"
+            exit 1
+          fi
+
+          new_short=$(git rev-parse --short HEAD)
+          echo "Successfully synced $FORK_BRANCH onto $latest_tag ($target_short -> $new_short)."
+          close_issue_if_open "Synced \`$FORK_BRANCH\` onto \`$UPSTREAM_SLUG@$latest_tag\` (\`$new_short\`)."
