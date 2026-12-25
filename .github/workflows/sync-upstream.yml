@@ -74,8 +74,11 @@ jobs:
           fi
 
           git remote add upstream "$UPSTREAM_REPO"
-          git fetch --no-tags upstream "refs/tags/${latest_tag}:refs/tags/${latest_tag}"
-          target_sha=$(git rev-parse "${latest_tag}^{commit}")
+          upstream_tag_ref="refs/upstream/tags/${latest_tag}"
+          # Keep upstream tags separate from the fork release tags, which intentionally
+          # point at the fork build commits rather than the upstream release commits.
+          git fetch --no-tags upstream "+refs/tags/${latest_tag}:${upstream_tag_ref}"
+          target_sha=$(git rev-parse "${upstream_tag_ref}^{commit}")
           target_short=$(git rev-parse --short "$target_sha")
 
           open_issue() {
@@ -130,8 +133,9 @@ jobs:
           ### Resolve locally
           \`\`\`sh
           git fetch origin --tags
+          git fetch --no-tags $UPSTREAM_REPO +refs/tags/$latest_tag:refs/upstream/tags/$latest_tag
           git checkout $FORK_BRANCH
-          git rebase $latest_tag
+          git rebase refs/upstream/tags/$latest_tag
           git push --force-with-lease --no-tags fork $FORK_BRANCH
           \`\`\`
 
@@ -155,8 +159,9 @@ jobs:
           ### Fix locally (or add a \`SYNC_TOKEN\` secret with \`workflow\` scope)
           \`\`\`sh
           git fetch origin --tags
+          git fetch --no-tags $UPSTREAM_REPO +refs/tags/$latest_tag:refs/upstream/tags/$latest_tag
           git checkout $FORK_BRANCH
-          git rebase $latest_tag
+          git rebase refs/upstream/tags/$latest_tag
           git push --force-with-lease --no-tags fork $FORK_BRANCH
           \`\`\`
 
