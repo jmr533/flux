@@ -217,9 +217,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Temporarily paused during GitHub hosted macOS runner shortages. Set the
+  # repository Actions variable FLUX_MAC_BUILDS_ENABLED=true to resume.
   macos:
     needs: sync
-    if: needs.sync.outputs.build_needed == 'true'
+    if: vars.FLUX_MAC_BUILDS_ENABLED == 'true' && needs.sync.outputs.build_needed == 'true'
     runs-on: macos-26
     defaults:
       run:
