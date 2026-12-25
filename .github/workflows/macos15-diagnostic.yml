@@ -1,4 +1,4 @@
-name: macOS 15 diagnostic
+name: macOS 15 Intel diagnostic
 on:
   push:
     branches: [diagnostic/macos-15]
@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 40
     defaults:
       run:
@@ -67,6 +67,7 @@ jobs:
           # The hardened runtime keeps injected libraries out of the app.
           codesign -dv "$app" 2>&1 | grep 'flags=.*runtime'
           lipo -info "$app/Contents/MacOS/Flux"
+          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/Flux"
           ditto -c -k --keepParent "$app" flux-macos.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
