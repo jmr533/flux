@@ -1,20 +1,19 @@
 name: Sync Upstream
 
-# Polls bjarneo/flux for a new stable release (GitHub Actions has no cross-repo
-# release webhook). Between releases this exits in a few seconds as a no-op.
-# When a new release appears, it syncs master, rebases
-# direct-android-mac-clipboard onto that release commit, and builds/publishes
-# a fork GitHub Release (Arch/Omarchy package, macOS app, and SHA256SUMS) so
-# devices with FLUX_RELEASES_URL pointed at jmr533/flux pick up updates from
-# this fork. On a rebase conflict or workflow-file push block, it opens or
-# updates a single issue on the fork.
+# Check upstream every six hours. Merge new releases into a candidate branch,
+# build/test that exact commit on both platforms, then fast-forward master and
+# publish a complete release. Never force-push master or overwrite release tags.
 on:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
+      validate_only:
+        description: Build the selected branch without changing master or releases
+        type: boolean
+        default: false
       force_release:
-        description: Rebuild and republish the latest upstream release tag even if it already exists
+        description: Rebuild an existing release only if its tag still points to the tested commit
         type: boolean
         default: false
 
@@ -27,16 +26,18 @@ concurrency:
 
 jobs:
   sync:
-    if: github.repository == 'jmr533/flux'
+    if: github.repository == 'jmr533/flux' && (github.ref == 'refs/heads/master' || (github.event_name == 'workflow_dispatch' && inputs.validate_only))
     runs-on: ubuntu-latest
     permissions:
       contents: write
       issues: write
     outputs:
+      build_needed: ${{ steps.sync.outputs.build_needed }}
       release_needed: ${{ steps.sync.outputs.release_needed }}
       tag: ${{ steps.sync.outputs.tag }}
       version: ${{ steps.sync.outputs.version }}
       sha: ${{ steps.sync.outputs.sha }}
+      base_sha: ${{ steps.sync.outputs.base_sha }}
       upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
     defaults:
       run:
@@ -44,30 +45,23 @@ jobs:
     env:
       UPSTREAM_SLUG: bjarneo/flux
       UPSTREAM_REPO: https://github.com/bjarneo/flux.git
-      UPSTREAM_BRANCH: master
-      FORK_BRANCH: direct-android-mac-clipboard
       ISSUE_TITLE: Upstream sync needs manual resolution
       FORCE_RELEASE: ${{ inputs.force_release || false }}
-      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+      VALIDATE_ONLY: ${{ inputs.validate_only || false }}
+      GH_TOKEN: ${{ inputs.validate_only && github.token || secrets.SYNC_TOKEN || github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.FORK_BRANCH }}
+          ref: ${{ inputs.validate_only && github.ref || 'refs/heads/master' }}
           fetch-depth: 0
-          token: ${{ secrets.SYNC_TOKEN || github.token }}
+          token: ${{ inputs.validate_only && github.token || secrets.SYNC_TOKEN || github.token }}
 
-      - name: Sync on new upstream release
+      - name: Prepare upstream integration candidate
         id: sync
         run: |
           set -euo pipefail
 
           latest_tag=$(gh api "repos/${UPSTREAM_SLUG}/releases/latest" --jq '.tag_name')
-          if [ -z "$latest_tag" ] || [ "$latest_tag" = "null" ]; then
-            echo "No published release found on $UPSTREAM_SLUG."
-            echo "release_needed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           if [[ ! "$latest_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::Unexpected upstream release tag: $latest_tag"
             exit 1
@@ -75,11 +69,10 @@ jobs:
 
           git remote add upstream "$UPSTREAM_REPO"
           upstream_tag_ref="refs/upstream/tags/${latest_tag}"
-          # Keep upstream tags separate from the fork release tags, which intentionally
-          # point at the fork build commits rather than the upstream release commits.
           git fetch --no-tags upstream "+refs/tags/${latest_tag}:${upstream_tag_ref}"
           target_sha=$(git rev-parse "${upstream_tag_ref}^{commit}")
-          target_short=$(git rev-parse --short "$target_sha")
+          base_sha=$(git rev-parse HEAD)
+          candidate_branch="integration/upstream-${latest_tag}-${base_sha:0:12}-${target_sha:0:12}"
 
           open_issue() {
             local body="$1"
@@ -92,117 +85,92 @@ jobs:
             fi
           }
 
-          close_issue_if_open() {
-            local note="$1"
-            local existing
-            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title --jq ".[] | select(.title == \"$ISSUE_TITLE\") | .number" | head -n 1 || true)
-            if [ -n "$existing" ]; then
-              gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "$note"
-            fi
-          }
-
-          if git merge-base --is-ancestor "$target_sha" HEAD; then
-            echo "$FORK_BRANCH already includes latest upstream release $latest_tag ($target_short)."
-            close_issue_if_open "Resolved: \`$FORK_BRANCH\` includes \`$UPSTREAM_SLUG@$latest_tag\` (\`$target_short\`)."
+          if [ "$VALIDATE_ONLY" = "true" ]; then
+            # Validate the exact selected branch; do not push a candidate, move
+            # master, or create/modify a tag/release.
+            release_needed=false
           else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            release_needed=true
+            if is_draft=$(gh release view "$latest_tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null); then
+              if [ "$is_draft" = "false" ] && [ "$FORCE_RELEASE" != "true" ]; then
+                if ! git merge-base --is-ancestor "$target_sha" HEAD; then
+                  echo "::error::Existing published release does not match master ancestry; refusing to replace it."
+                  exit 1
+                fi
+                echo "Published release $latest_tag already exists; master includes upstream."
+                echo "build_needed=false" >> "$GITHUB_OUTPUT"
+                echo "release_needed=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
 
-            # Keep the fork's master branch synced when a new release lands.
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f "branch=$UPSTREAM_BRANCH" || true
+            if ! git merge-base --is-ancestor "$target_sha" HEAD; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              remote_candidate=$(git ls-remote --heads origin "refs/heads/$candidate_branch")
+              if [ -n "$remote_candidate" ]; then
+                git fetch --no-tags origin "refs/heads/$candidate_branch:refs/remotes/origin/$candidate_branch"
+                git checkout --detach "refs/remotes/origin/$candidate_branch"
+                git merge-base --is-ancestor "$base_sha" HEAD
+                git merge-base --is-ancestor "$target_sha" HEAD
+                echo "Reusing candidate $candidate_branch."
+              else
+                git switch --create "$candidate_branch" "$base_sha"
+                if ! git merge --no-ff --no-edit "$target_sha"; then
+                  conflicts=$(git diff --name-only --diff-filter=U || true)
+                  git merge --abort || true
+                  body=$(cat <<EOF
+          Upstream release $latest_tag could not be merged into a temporary candidate. Stable master is unchanged.
 
-            commits=$(git log --oneline "HEAD..$target_sha" | head -n 30)
-            echo "New upstream release $latest_tag ($target_short) detected; rebasing $FORK_BRANCH..."
-
-            if ! git rebase "$target_sha"; then
-              conflicts=$(git diff --name-only --diff-filter=U || true)
-              git rebase --abort || true
-              body=$(cat <<EOF
-          Automatic rebase of \`$FORK_BRANCH\` onto upstream release \`$UPSTREAM_SLUG@$latest_tag\` (\`$target_short\`) hit merge conflicts.
-
-          ### Conflicting files
+          Conflicts:
           \`\`\`
-          ${conflicts:-"(see workflow logs)"}
+          $conflicts
           \`\`\`
 
-          ### Commits in $latest_tag
-          \`\`\`
-          $commits
-          \`\`\`
-
-          ### Resolve locally
-          \`\`\`sh
-          git fetch origin --tags
-          git fetch --no-tags $UPSTREAM_REPO +refs/tags/$latest_tag:refs/upstream/tags/$latest_tag
-          git checkout $FORK_BRANCH
-          git rebase refs/upstream/tags/$latest_tag
-          git push --force-with-lease --no-tags fork $FORK_BRANCH
-          \`\`\`
+          Resolve on candidate branch $candidate_branch based on $base_sha, merging upstream commit $target_sha. Push that candidate normally, then rerun Sync Upstream. Do not force-push master.
 
           Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
           EOF
           )
-              open_issue "$body"
-              exit 1
+                  open_issue "$body"
+                  exit 1
+                fi
+                git push --no-tags origin "HEAD:refs/heads/$candidate_branch"
+              fi
             fi
-
-            if ! push_err=$(git push --force-with-lease --no-tags origin "HEAD:$FORK_BRANCH" 2>&1); then
-              echo "$push_err"
-              body=$(cat <<EOF
-          Rebase of \`$FORK_BRANCH\` onto upstream release \`$UPSTREAM_SLUG@$latest_tag\` (\`$target_short\`) succeeded cleanly, but pushing failed (usually because the release modified a file under \`.github/workflows/\` and \`GITHUB_TOKEN\` lacks \`workflow\` scope).
-
-          ### Push output
-          \`\`\`
-          $push_err
-          \`\`\`
-
-          ### Fix locally (or add a \`SYNC_TOKEN\` secret with \`workflow\` scope)
-          \`\`\`sh
-          git fetch origin --tags
-          git fetch --no-tags $UPSTREAM_REPO +refs/tags/$latest_tag:refs/upstream/tags/$latest_tag
-          git checkout $FORK_BRANCH
-          git rebase refs/upstream/tags/$latest_tag
-          git push --force-with-lease --no-tags fork $FORK_BRANCH
-          \`\`\`
-
-          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-          EOF
-          )
-              open_issue "$body"
-              exit 1
-            fi
-
-            new_short=$(git rev-parse --short HEAD)
-            echo "Successfully synced $FORK_BRANCH onto $latest_tag ($target_short -> $new_short)."
-            close_issue_if_open "Synced \`$FORK_BRANCH\` onto \`$UPSTREAM_SLUG@$latest_tag\` (\`$new_short\`)."
           fi
 
           head_sha=$(git rev-parse HEAD)
-          release_exists=false
-          if is_draft=$(gh release view "$latest_tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null); then
-            if [ "$is_draft" = "false" ]; then
-              release_exists=true
+          # An existing fork tag may only be reused at its original commit.
+          # Check before starting any expensive builds or promoting master.
+          if [ "$release_needed" = "true" ]; then
+            remote_tag=$(git ls-remote --tags origin "refs/tags/$latest_tag")
+          else
+            remote_tag=""
+          fi
+          if [ -n "$remote_tag" ]; then
+            fork_tag_ref="refs/fork-release/tags/$latest_tag"
+            git fetch --no-tags origin "+refs/tags/$latest_tag:$fork_tag_ref"
+            if [ "$(git rev-parse "${fork_tag_ref}^{commit}")" != "$head_sha" ]; then
+              echo "::error::Fork tag $latest_tag already points to another commit; refusing to move it. Use validate_only to test without publishing."
+              exit 1
             fi
           fi
 
-          if [ "$release_exists" = "true" ] && [ "$FORCE_RELEASE" != "true" ]; then
-            echo "Published release $latest_tag already exists on $GITHUB_REPOSITORY."
-            echo "release_needed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "Release $latest_tag will be built from $head_sha."
+          echo "Building candidate $head_sha (base $base_sha, upstream $target_sha)."
           {
-            echo "release_needed=true"
+            echo "build_needed=true"
+            echo "release_needed=$release_needed"
             echo "tag=$latest_tag"
             echo "version=${latest_tag#v}"
             echo "sha=$head_sha"
+            echo "base_sha=$base_sha"
             echo "upstream_sha=$target_sha"
           } >> "$GITHUB_OUTPUT"
 
   arch:
     needs: sync
-    if: needs.sync.outputs.release_needed == 'true'
+    if: needs.sync.outputs.build_needed == 'true'
     runs-on: ubuntu-latest
     container: archlinux:base-devel@sha256:51dd3d24f7fba779e7c471caeee7804c50e8c134ad948e19685a1c83a42facc3
     defaults:
@@ -251,7 +219,7 @@ jobs:
 
   macos:
     needs: sync
-    if: needs.sync.outputs.release_needed == 'true'
+    if: needs.sync.outputs.build_needed == 'true'
     runs-on: macos-26
     defaults:
       run:
@@ -300,11 +268,12 @@ jobs:
           retention-days: 14
 
   publish:
-    needs: [sync, arch]
-    if: needs.sync.outputs.release_needed == 'true'
+    needs: [sync, arch, macos]
+    if: needs.sync.outputs.release_needed == 'true' && needs.arch.result == 'success' && needs.macos.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      issues: write
     defaults:
       run:
         shell: bash
@@ -318,18 +287,24 @@ jobs:
         with:
           name: arch-package
           path: artifacts/arch
-      - name: Prepare release files and notes
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-app
+          path: artifacts/macos
+      - name: Prepare complete release files and notes
         env:
           TAG: ${{ needs.sync.outputs.tag }}
+          VERSION: ${{ needs.sync.outputs.version }}
           UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
         run: |
           set -euo pipefail
           mkdir -p release
           find artifacts/arch -name '*.pkg.tar.zst' -exec cp {} release/ \;
-          (cd release && sha256sum -- *.pkg.tar.zst > SHA256SUMS)
-
+          compgen -G 'release/*.pkg.tar.zst' >/dev/null
+          cp artifacts/macos/flux-macos.zip "release/flux-macos-${VERSION}.zip"
+          (cd release && sha256sum -- *.pkg.tar.zst *.zip > SHA256SUMS)
           {
-            echo "Fork build of \`bjarneo/flux@$TAG\` from \`direct-android-mac-clipboard\`."
+            echo "Fork build of \`bjarneo/flux@$TAG\` from the stable \`master\` branch."
             echo
             echo "## Fork Changes"
             echo
@@ -343,17 +318,41 @@ jobs:
             echo
             echo "Upstream release: https://github.com/bjarneo/flux/releases/tag/$TAG"
           } > release-notes.md
-          cat release-notes.md
-      - name: Tag and publish release
+
+      - name: Promote tested commit and publish release
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.sync.outputs.tag }}
           SHA: ${{ needs.sync.outputs.sha }}
+          BASE_SHA: ${{ needs.sync.outputs.base_sha }}
+          ISSUE_TITLE: Upstream sync needs manual resolution
         run: |
           set -euo pipefail
-          git tag -f "$TAG" "$SHA"
-          git push --force origin "refs/tags/$TAG"
+          test "$(git rev-parse HEAD)" = "$SHA"
+          git merge-base --is-ancestor "$BASE_SHA" "$SHA"
+
+          # Detect an existing tag before promotion, and never overwrite it.
+          tag_exists=false
+          remote_tag=$(git ls-remote --tags origin "refs/tags/$TAG")
+          if [ -n "$remote_tag" ]; then
+            git fetch --no-tags origin "+refs/tags/$TAG:refs/fork-release/tags/$TAG"
+            test "$(git rev-parse "refs/fork-release/tags/$TAG^{commit}")" = "$SHA"
+            tag_exists=true
+          fi
+
+          # If another change reached master during CI, leave it alone and retry
+          # from the new base. A normal Git push also rejects non-fast-forward
+          # races between this check and the push.
+          actual_base=$(git ls-remote --heads origin refs/heads/master | cut -f1)
+          if [ "$actual_base" != "$BASE_SHA" ] && [ "$actual_base" != "$SHA" ]; then
+            echo "::error::master changed during the build; rerun against the new base."
+            exit 1
+          fi
+          git push --no-tags origin "$SHA:refs/heads/master"
+          if [ "$tag_exists" = "false" ]; then
+            git push origin "$SHA:refs/tags/$TAG"
+          fi
 
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             if [ "$draft" = "false" ]; then
@@ -366,59 +365,7 @@ jobs:
           gh release upload "$TAG" release/* --clobber
           gh release edit "$TAG" --draft=false --latest=true
 
-  publish-macos:
-    needs: [sync, publish, macos]
-    if: needs.sync.outputs.release_needed == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.sync.outputs.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: arch-package
-          path: artifacts/arch
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: macos-app
-          path: artifacts/macos
-      - name: Attach macOS asset and update checksums
-        env:
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.sync.outputs.tag }}
-          VERSION: ${{ needs.sync.outputs.version }}
-          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          find artifacts/arch -name '*.pkg.tar.zst' -exec cp {} release/ \;
-          cp artifacts/macos/flux-macos.zip "release/flux-macos-${VERSION}.zip"
-          (cd release && sha256sum -- *.pkg.tar.zst *.zip > SHA256SUMS)
-
-          {
-            echo "Fork build of \`bjarneo/flux@$TAG\` from \`direct-android-mac-clipboard\`."
-            echo
-            echo "## Fork Changes"
-            echo
-            git log "${UPSTREAM_SHA}..HEAD" --format='- %s (`%h`)'
-            echo
-            echo "## Checksums (SHA256)"
-            echo
-            echo '```'
-            cat release/SHA256SUMS
-            echo '```'
-            echo
-            echo "Upstream release: https://github.com/bjarneo/flux/releases/tag/$TAG"
-          } > release-notes.md
-
-          gh release upload "$TAG" "release/flux-macos-${VERSION}.zip" --clobber
-          gh release upload "$TAG" release/SHA256SUMS --clobber
-          gh release edit "$TAG" --notes-file release-notes.md
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title --jq ".[] | select(.title == \"$ISSUE_TITLE\") | .number" | head -n 1 || true)
+          if [ -n "$existing" ]; then
+            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "Resolved by tested release $TAG ($SHA)."
+          fi
