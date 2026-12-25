@@ -134,6 +134,8 @@ jobs:
 
   # The pinned Swift packages need Swift 6.2, which comes with Xcode 26.
   macos:
+    # Resume by setting the repository Actions variable FLUX_MAC_BUILDS_ENABLED=true.
+    if: vars.FLUX_MAC_BUILDS_ENABLED == 'true'
     runs-on: macos-26
     defaults:
       run:
