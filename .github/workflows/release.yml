@@ -19,6 +19,9 @@ concurrency:
 
 jobs:
   version:
+    # A full release requires Mac artifacts; leave all release assets untouched
+    # when the Mac build is paused. Resume via FLUX_MAC_BUILDS_ENABLED=true.
+    if: vars.FLUX_MAC_BUILDS_ENABLED == 'true'
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
